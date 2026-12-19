@@ -55,6 +55,42 @@ function health(h,row){
   for(const [day,n,v] of h.comparisons||[])s+=row(day+" · "+n+" matched cycles",v==null?"Learning":num(v)+"% split change");
   return s+(h.events.map(([day,note])=>row(day,note)).join("")||"Record a date and work performed in integration options.");
 }
+function filters(e,tag){
+  if(!e)return "";
+  return '<div>'+["","Bright","Dim","Dark","Wet","Dry","Day","Night","Frost risk"].map(t=>'<button data-tag="'+t+'" aria-pressed="'+((tag||"")===t)+'">'+(t||"All")+'</button>').join("")+'</div>';
+}
+function filtered(a,tag){
+  if(!tag||!a.environment)return a.health;
+  const coverage={};
+  for(const [k,v] of Object.entries(a.environment.bins))if(k.startsWith(tag+" "))coverage[k.split(" ")[1]]=[0,0,0,...v];
+  return {coverage,imported:tag+" · qualifying intervals only"};
+}
+function environment(e,row){
+  if(!e)return "Waiting for weather observations";
+  let s='<h3>Outdoor °F × solar W/m²</h3><div style="display:grid;grid-template-columns:repeat(6,1fr);gap:3px;text-align:center;font-size:12px">'+
+    ["°F","0","1–99","100+","300+","600+"].map(k=>"<small>"+k+"</small>").join("");
+  const max=Math.max(1,...Object.values(e.grid).flat());
+  for(const [k,values] of Object.entries(e.grid).sort((a,b)=>+a[0]-b[0])){
+    s+="<b>"+esc(k)+"</b>"+values.map(v=>'<div style="padding:6px 0;border-radius:4px;background:rgba(220,146,23,'+(.04+.55*Math.sqrt(v/max))+')">'+num(v)+'</div>').join("");
+  }
+  s+='</div><p>Qualifying intervals across all modes. Solar columns show lower bounds.</p><h3>Held-out error · lower is better</h3><p>Temperature alone → weather model. Both use completed cycles. Experimental results do not affect alerts.</p>';
+  for(const [k,v] of Object.entries(e.models)){
+    const unit=k.endsWith("rate")?"°F/h":k.endsWith("split")?"°F":"min";
+    s+='<details><summary>'+esc(k)+" · "+(v.held?num(v.base)+" → "+num(v.weather)+" "+unit:"Learning")+'</summary>'+row("Intervals / days",v.n+" / "+v.days);
+    if(v.held){
+      s+=row("Held out",v.held)+row("Weather model",v.weather<v.base?"Lower error":"No improvement");
+      for(const [i,label] of [[1,"Observed"],[2,"Weather estimate"]])s+=graph(label+" · "+unit,v.points.map(p=>[p[0],p[i]]),i===1?"#20b6aa":"#ed9649");
+      s+="<p>Model weights per standard deviation. Associations only.</p>"+Object.entries(v.weights).map(([n,w])=>row(n,w)).join("");
+    }
+    s+="</details>";
+  }
+  s+='<details><summary>Solar exposure · W/m²</summary>';
+  ["Cycle median","Prior 30 min","Prior hour","Prior 3 hours","Prior 6 hours"].forEach((n,i)=>s+=graph(n,e.lag.map(p=>[stamp(p[0]),p[i+1]]),"#ed9649"));
+  s+='</details><details><summary>Median split by outdoor °F</summary>';
+  for(const [k,b] of Object.entries(e.curves))s+=graph(k,Object.entries(b).sort((a,b)=>+a[0]-b[0]));
+  return s+"</details>";
+}
+
 class Insights extends HTMLElement {
   constructor(){super();this.attachShadow({mode:"open"});this.page=0}
   setConfig(c){if(!c.entity)throw Error("Select the HVAC Insights Monitor entity");this.cfg=c}
@@ -67,10 +103,11 @@ class Insights extends HTMLElement {
     const rows=o=>Object.entries(o||{}).map(([k,v])=>row(k,v)).join("");
     const series=(name,j,c)=>graph(name,a.trace.map(r=>[stamp(r[0]),r[j]]),c);
     const days=Object.entries(a.days).sort(), today=a.days[a.day]||{};
-    const tabs=["Live","Models","History","Cycles","Outlook","Rooms","Alerts","Coverage","Health"];
+    const tabs=["Live","Models","History","Cycles","Outlook","Rooms","Alerts","Coverage","Health","Environment"];
     let body="";
     switch(this.page){
-      case 7: body='<h3>Outdoor temperature coverage</h3><button data-scale="time" aria-pressed="'+(!this.cycles)+'">Time</button><button data-scale="cycles" aria-pressed="'+!!this.cycles+'">Qualifying cycles</button>'+heatmap(a.health,this.cycles);break;
+      case 9: body=environment(a.environment,row);break;
+      case 7: body='<h3>Outdoor temperature coverage</h3><button data-scale="time" aria-pressed="'+(!this.cycles&&!this.filterTag)+'">Time</button><button data-scale="cycles" aria-pressed="'+!!this.cycles+'">Qualifying cycles</button>'+filters(a.environment,this.filterTag)+heatmap(filtered(a,this.filterTag),this.cycles||!!this.filterTag);break;
       case 8: body=health(a.health,row);break;
       case 0:
         body=series("Indoor · °F",1)+series("Supply − return · °F",3,"#ed9649")+series("Outdoor · °F",2,"#799cef")+
@@ -107,7 +144,8 @@ class Insights extends HTMLElement {
     <section><div>Indoor<strong>${num(a.inside)}°F</strong></div><div>Outside<strong>${num(a.outside)}°F</strong></div><div>ΔT<strong>${num(a.delta)}°F</strong></div></section>
     ${a.issues.map(i=>"<aside>"+esc(i)+"</aside>").join("")}
     <nav>${tabs.map((n,i)=>'<button aria-pressed="'+(i===this.page)+'">'+n+'</button>').join("")}</nav>${body}</ha-card>`;
-    root.querySelectorAll("[data-scale]").forEach(el=>el.onclick=()=>{this.cycles=el.dataset.scale==="cycles";this.render()});
+    root.querySelectorAll("[data-tag]").forEach(el=>el.onclick=()=>{this.filterTag=el.dataset.tag;this.cycles=true;this.render()});
+    root.querySelectorAll("[data-scale]").forEach(el=>el.onclick=()=>{this.filterTag="";this.cycles=el.dataset.scale==="cycles";this.render()});
     root.querySelectorAll("nav button").forEach((el,i)=>el.onclick=()=>{this.page=i;this.render()});
   }
 }
