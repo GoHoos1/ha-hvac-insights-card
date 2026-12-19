@@ -14,6 +14,47 @@ function graph(title,points,color="#20b6aa"){
   });
   return '<h3>'+esc(title)+'</h3><svg role="img" aria-label="'+esc(title)+'" viewBox="0 0 356 124"><path stroke="currentColor" opacity=".16" d="M40 19H344 M40 58H344 M40 98H344"/><text x="0" y="102">'+num(lo)+'</text><text x="0" y="22">'+(hi===lo?"":num(hi))+'</text><path stroke="'+color+'" stroke-width="2" fill="none" d="'+path+'"/>'+dots+'<text x="40" y="119">'+esc(points[0][0])+'</text><text text-anchor="end" x="344" y="119">'+esc(points.at(-1)[0])+'</text></svg>';
 }
+function heatmap(h,cycles){
+  if(!h?.coverage)return "Waiting for HVAC Insights 0.2.0";
+  const all=Object.keys(h.coverage), buckets=all.filter(b=>b!=="any").map(Number).sort((a,b)=>a-b);
+  if(!all.length)return "Waiting for the first complete minute.";
+  const keys=[];
+  for(let i=buckets[0];i<=buckets.at(-1)&&keys.length<100;i+=5)keys.push(String(i));
+  if(all.includes("any"))keys.push("any");
+  const rows=keys.map(k=>(h.coverage[k]||[0,0,0,0,0,0]).slice(cycles?3:0,cycles?6:3));
+  const max=Math.max(1,...rows.flat());
+  let s='<div class="matrix"><small>Outside</small><small>Heat</small><small>Cool</small><small>Idle</small>';
+  rows.forEach((r,i)=>{
+    const k=keys[i];
+    s+='<b>'+(k==="any"?"Unknown":esc(k)+"°F")+'</b>';
+    r.forEach((v,j)=>{
+      const rgb=["229,130,42","51,147,224","35,167,148"][j];
+      const value=cycles?v:v>=60?num(v/60)+"h":num(v)+"m";
+      s+='<div title="'+v+(cycles?" cycles":" minutes")+'" style="background:rgba('+rgb+','+(v ? .12+.50*Math.sqrt(v/max):.035)+')">'+(v?value:"0")+'</div>';
+    });
+  });
+  return s+'</div><p>Nearest 5°F · darker cells mean more data. '+(cycles?"Complete qualifying intervals, grouped by median outdoor temperature.":"Observed time by operating mode, including short runs.")+'</p>'+esc(h.imported);
+}
+function health(h,row){
+  if(!h)return "Waiting for HVAC Insights 0.2.0";
+  let s=row("Reference",h.anchor?new Date(h.anchor*1000).toLocaleDateString():"Provisional · first six pairs");
+  if(h.balance)s+=row("Balance point °F · reference → recent",h.balance.map(num).join(" → "));
+  if(!Object.keys(h.curves).length)s+="<p>Learning · each outdoor band needs six cycles with paired duct readings.</p>";
+  for(const [key,v] of Object.entries(h.curves)){
+    s+='<details '+(v.alert?"open":"")+'><summary>'+esc(key)+'°F · '+(v.change==null?"Learning":num(v.change)+"%")+'</summary>'+
+     row("Reference period",stamp(v.start)+" – "+stamp(v.end))+
+     row("Reference / rolling / recent °F",[v.reference,v.long,v.recent].map(num).join(" / "))+
+     row("Comparable cycles",v.n+" over "+v.days+" days")+
+     row("Indoor °F/h · reference → recent",v.rate.map(num).join(" → "))+
+     row("Idle drift °F/h",v.off?.map(num).join(" → "))+
+     row("Estimated duty %",v.duty?.map(num).join(" → "))+
+     row("Run min · reference → recent",v.duration.map(num).join(" → "))+
+     graph("Delivered ΔT magnitude · °F",v.history.map(([t,y])=>[stamp(t),y]),"#ed9649")+"</details>";
+  }
+  s+="<p>Changes compare matched cycles. Low coverage, duct losses, airflow and weather can affect results. This cannot diagnose a refrigerant leak.</p><h3>Maintenance</h3>";
+  for(const [day,n,v] of h.comparisons||[])s+=row(day+" · "+n+" matched cycles",v==null?"Learning":num(v)+"% split change");
+  return s+(h.events.map(([day,note])=>row(day,note)).join("")||"Record a date and work performed in integration options.");
+}
 class Insights extends HTMLElement {
   constructor(){super();this.attachShadow({mode:"open"});this.page=0}
   setConfig(c){if(!c.entity)throw Error("Select the HVAC Insights Monitor entity");this.cfg=c}
@@ -26,9 +67,11 @@ class Insights extends HTMLElement {
     const rows=o=>Object.entries(o||{}).map(([k,v])=>row(k,v)).join("");
     const series=(name,j,c)=>graph(name,a.trace.map(r=>[stamp(r[0]),r[j]]),c);
     const days=Object.entries(a.days).sort(), today=a.days[a.day]||{};
-    const tabs=["Live","Models","History","Cycles","Outlook","Rooms","Alerts"];
+    const tabs=["Live","Models","History","Cycles","Outlook","Rooms","Alerts","Coverage","Health"];
     let body="";
     switch(this.page){
+      case 7: body='<h3>Outdoor temperature coverage</h3><button data-scale="time" aria-pressed="'+(!this.cycles)+'">Time</button><button data-scale="cycles" aria-pressed="'+!!this.cycles+'">Qualifying cycles</button>'+heatmap(a.health,this.cycles);break;
+      case 8: body=health(a.health,row);break;
       case 0:
         body=series("Indoor · °F",1)+series("Supply − return · °F",3,"#ed9649")+series("Outdoor · °F",2,"#799cef")+
           rows({"Target °F":a.target,"Supply °F":a.supply,"Return °F":a.return,"Expected split magnitude °F":a.expected,"Relative split %":a.index,"Thermostat action":a.mode,"Source":a.detail?.startsWith("possible")?"Inferred · low confidence":"Reported","Current action minutes":a.minutes,"Power kW":a.kw,"Humidity":a.humidity,"Wind":a.wind,"Solar":a.solar});break;
@@ -50,6 +93,9 @@ class Insights extends HTMLElement {
       case 6: body=row("Missing inputs",a.missing.join(", ")||"None")+a.alerts.map(v=>row(stamp(v.t),v.message)).join("");break;
     }
     root.innerHTML=`<style>
+    .matrix{display:grid;grid-template-columns:1.2fr repeat(3,1fr);gap:4px;text-align:center;margin:12px 0}
+    .matrix>*{padding:6px 1px;border-radius:5px;font-variant-numeric:tabular-nums}
+    .matrix b{text-align:left}nav{flex-wrap:wrap}
     ha-card{display:block;padding:20px;color:var(--primary-text-color);font:14px/1.5 system-ui;font-variant-numeric:tabular-nums}
     header,.row,section,nav{display:flex;justify-content:space-between;align-items:center;gap:10px}
     header{font-weight:650;font-size:17px}small,p,span{color:var(--secondary-text-color)}strong{display:block;font-size:clamp(20px,5vw,32px);letter-spacing:-1px}
@@ -61,7 +107,8 @@ class Insights extends HTMLElement {
     <section><div>Indoor<strong>${num(a.inside)}°F</strong></div><div>Outside<strong>${num(a.outside)}°F</strong></div><div>ΔT<strong>${num(a.delta)}°F</strong></div></section>
     ${a.issues.map(i=>"<aside>"+esc(i)+"</aside>").join("")}
     <nav>${tabs.map((n,i)=>'<button aria-pressed="'+(i===this.page)+'">'+n+'</button>').join("")}</nav>${body}</ha-card>`;
-    root.querySelectorAll("button").forEach((el,i)=>el.onclick=()=>{this.page=i;this.render()});
+    root.querySelectorAll("[data-scale]").forEach(el=>el.onclick=()=>{this.cycles=el.dataset.scale==="cycles";this.render()});
+    root.querySelectorAll("nav button").forEach((el,i)=>el.onclick=()=>{this.page=i;this.render()});
   }
 }
 customElements.define("hvac-insights-card",Insights);
